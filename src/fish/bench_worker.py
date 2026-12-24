@@ -92,6 +92,9 @@ def run(req):
         opt_kwargs["foreach"] = True
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr,
                                   weight_decay=cfg.weight_decay, **opt_kwargs)
+    if "optimizer" in req:
+        from .phase_b1 import build_optimizer
+        optimizer = build_optimizer(model, cfg, req["optimizer"], opt_kwargs)
     rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 1)
     resident = ResidentSampler(stream, device, req["gpu_data_max_mib"]) if case.resident else None
     autocast = lambda: torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else nullcontext()
@@ -158,7 +161,7 @@ def run(req):
         mark("optimizer_start")
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         for group in optimizer.param_groups:
-            group["lr"] = lr_schedule(cfg, i)
+            group["lr"] = lr_schedule(cfg, i) * group.get("lr_factor", 1.)
         optimizer.step()
         refresh()
         mark("optimizer_end")
