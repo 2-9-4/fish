@@ -132,12 +132,21 @@ def run(req):
             e.record()
             events.append((name, e))
 
+    batch_plan = req.get("batch_plan")
+    if batch_plan is not None:
+        if len(batch_plan) != req["warmup"] + req["steps"] or any(b < 1 for b in batch_plan) or req.get("profile"):
+            raise ValueError("invalid batch plan")
+    def accum_at(i):
+        return batch_plan[i] if batch_plan is not None else case.grad_accum
+    def tokens_at(i):
+        return accum_at(i) * case.batch_size * cfg.block_size
     def step(i):
+        accum = accum_at(i)
         mark("zero_start")
         optimizer.zero_grad(set_to_none=not stable_grad)
         mark("zero_end")
         total_loss = 0.0 if case.sync == "microbatch" else torch.zeros((), device=device)
-        for _ in range(case.grad_accum):
+        for _ in range(accum):
             mark("data_start")
             if resident is None:
                 x, y = stream.sample("train", case.batch_size, device, rng)
@@ -150,11 +159,11 @@ def run(req):
             mark("forward_end")
             mark("backward_start")
             if case.sync == "microbatch":
-                total_loss += float(loss.detach()) / case.grad_accum
+                total_loss += float(loss.detach()) / accum
             else:
                 # Accumulate in FP32 on device; don't call .item() in this loop.
-                total_loss.add_(loss.detach().float() / case.grad_accum)
-            (loss / case.grad_accum).backward()
+                total_loss.add_(loss.detach().float() / accum)
+            (loss / accum).backward()
             # Do not retain the output of a compiled/captured forward over the next call.
             del logits, loss
             mark("backward_end")
@@ -184,7 +193,7 @@ def run(req):
         losses = []
         with torch.no_grad():
             for _ in range(cfg.eval_batches):
-                x, y = stream.sample("val", cfg.batch_size, device, eval_rng)
+                x, y = stream.sample("val", req.get("eval_batch_size", cfg.batch_size), device, eval_rng)
                 with autocast():
                     _, loss = model(x, y, loops=cfg.loops)
                 losses.append(value(loss))
@@ -217,7 +226,7 @@ def run(req):
                 last = step(req["warmup"] + done + k)
             sync()  # essential: queued GPU work must finish before stopping the timer
             elapsed = time.perf_counter() - t0
-            tokens = count * case.effective_batch * cfg.block_size
+            tokens = sum(tokens_at(i) for i in range(req["warmup"]+done, req["warmup"]+done+count))
             windows.append({"steps": count, "seconds": elapsed, "tokens": tokens,
                             "tokens_per_second": tokens / elapsed, "last_loss": value(last)})
             done += count
@@ -227,6 +236,7 @@ def run(req):
                 loss = evaluate()
                 eval_seconds += time.perf_counter()-t_eval
                 convergence.append(dict(step=req["warmup"]+done, val_loss=loss,
+                    tokens=sum(tokens_at(i) for i in range(req["warmup"]+done)), train_loss=value(last),
                     training_seconds=warmup_seconds+sum(w["seconds"] for w in windows),
                     wall_seconds=time.perf_counter()-setup_start))
             print(f"timed step {done}/{req['steps']}: {tokens / elapsed:,.0f} tok/s", flush=True)
@@ -266,7 +276,7 @@ def run(req):
                 effective_layers=model.description(cfg.loops)["effective_layers"],
                 setup_seconds=setup_seconds, first_step_seconds=first_step_seconds,
                 warmup_seconds=warmup_seconds, timed_seconds=seconds, timed_tokens=tokens,
-                total_training_tokens=(req["warmup"] + req["steps"]) * case.effective_batch * cfg.block_size,
+                total_training_tokens=sum(tokens_at(i) for i in range(req["warmup"] + req["steps"])),
                 tokens_per_second=tokens / seconds, peak_allocated_gib=allocated,
                 peak_reserved_gib=reserved, val_loss=sum(losses) / len(losses),
                 train_loss=windows[-1]["last_loss"], windows=windows, diagnostics=diagnostics, convergence=convergence, eval_seconds=eval_seconds)
