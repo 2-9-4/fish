@@ -1,0 +1,49 @@
+# fish
+
+Small-scale PyTorch language-model training experiments for an 8 GB GPU, with Dory-inspired shared recurrent transformer layers.
+
+**Not an exact Dory reproduction.** No giant corpus index, huge sparse embedding table, or claimed GPU benchmark yet. Uses real held-out validation, deterministic batch sampling, resumable checkpoints, and tokens/sec/VRAM logging.
+
+## Start here
+
+```bash
+git clone https://github.com/2-9-4/fish.git
+cd fish
+python3 -m venv .venv && source .venv/bin/activate
+# Install CUDA PyTorch from https://pytorch.org/get-started/locally/ if needed.
+pip install -e '.[data,test]'
+python -c 'import torch; print(torch.__version__, torch.cuda.is_available())'
+python -m fish.data --dataset tinyshakespeare --out data/tinyshakespeare
+python -m unittest discover -s tests -v
+python -m fish.train --config configs/smoke.json
+python -m fish.train --config configs/4060-byte.json
+```
+
+Byte-level tiny Shakespeare is only a fast systems baseline, **not a GPT-2-quality result**. For a more relevant 50K-vocabulary benchmark:
+
+```bash
+python -m fish.data --dataset tinystories --out data/tinystories-gpt2 --tokenizer gpt2 --max-docs 20000
+python -m fish.train --config configs/4060-bpe.json
+```
+
+TinyStories uses a bounded number of documents; the streaming loader may fetch whole remote shards. No n-gram retrieval index is used.
+
+## Controlled recurrence experiment
+
+At `loops=1`, the model runs prefix + shared core + suffix once. With `loops=2` it executes the **same core weights twice**, increasing effective depth without adding parameters. For a new run, copy a JSON config, change its `out`, and set:
+
+```json
+{"loops": 1, "mixed_loops": true, "mixed_loops_start": 0.5, "max_loops": 4}
+```
+
+The second half of training samples loop counts 1–4. This is a simplified ablation, not Dory's full training recipe. Benchmark validation loss **and wall time**, under matched seeds, datasets and token budgets.
+
+## Output
+
+`runs/<name>/metrics.jsonl` contains loss, validation perplexity, step time, tokens/s, loop count, total tokens, peak GPU allocated VRAM. `last.pt` saves optimizer and RNG state; `best.pt` contains validation-best weights. Resume with `--resume`, using the same config. Use a new `--out` for independent experiments.
+
+If you get CUDA OOM, lower `batch_size`, then `block_size`. Increase `grad_accum` to maintain comparable effective batch size. 8 GB fit has not yet been tested on actual hardware.
+
+## Next
+
+Muon vs AdamW benchmark, RoPE/QK norm, recurrence conditioning, depth self-distillation, sampled softmax, parameter/FLOP-matched controls, inference harness, quantization experiments. No claim of improvement until independently measured.
