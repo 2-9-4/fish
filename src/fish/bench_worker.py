@@ -74,8 +74,13 @@ def run(req):
                      dropout=cfg.dropout, default_loops=cfg.loops)
     model = FishLM(mc).to(device)
     if req.get("variant"):
-        from .phase_a3 import configure_model
-        configure_model(model, req["variant"])
+        variant = req["variant"]
+        if variant.startswith("a4:"):
+            from .phase_a4 import configure_model
+            configure_model(model, variant[3:])
+        else:
+            from .phase_a3 import configure_model
+            configure_model(model, variant)
     fused = device == "cuda" and case.fused_adam
     # Reference matches train.py; only the ablation explicitly forces foreach.
     opt_kwargs = {"fused": fused}
