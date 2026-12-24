@@ -95,12 +95,14 @@ def main(argv=None):
     import sys
     args = list(sys.argv[1:] if argv is None else argv)
     defaults = {"--out":"runs/phase-a5", "--batches":"16,32",
-                "--variants":",".join(VARIANTS), "--steps":"980",
+                "--variants":",".join(VARIANTS), "--steps":"960",
                 "--seeds":"1337,1338", "--eval-every":"100",
                 "--targets":"2.0,1.8,1.6,1.4", "--phase":"a5"}
     for k,v in defaults.items():
         if not any(a==k or a.startswith(k+"=") for a in args):
             args.extend([k,v])
+    if "--no-profile" not in args:
+        args.append("--no-profile")
     return run(args)
 
 if __name__ == "__main__":
