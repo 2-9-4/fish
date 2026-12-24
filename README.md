@@ -44,6 +44,18 @@ The second half of training samples loop counts 1–4. This is a simplified abla
 
 If you get CUDA OOM, lower `batch_size`, then `block_size`. Increase `grad_accum` to maintain comparable effective batch size. 8 GB fit has not yet been tested on actual hardware.
 
+## Phase A automated GPU benchmark
+
+Run the automatic systems ablations against the existing byte-level baseline:
+
+```bash
+python -m fish.bench --no-compile --repeats 1 --steps 30 --out runs/phase-a-quick
+python -m fish.bench --out runs/phase-a-full
+```
+
+See [the Phase A guide](docs/phase-a.md) for the test matrix, cold-start timing,
+controls, failure isolation and report format. The original trainer is unchanged.
+
 ## Next
 
 Muon vs AdamW benchmark, RoPE/QK norm, recurrence conditioning, depth self-distillation, sampled softmax, parameter/FLOP-matched controls, inference harness, quantization experiments. No claim of improvement until independently measured.

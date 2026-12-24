@@ -1,0 +1,216 @@
+"""One Phase A measurement in a fresh process; invoked by fish.bench."""
+from __future__ import annotations
+
+from contextlib import nullcontext
+from dataclasses import asdict
+import math
+from pathlib import Path
+import random
+import sys
+import time
+import traceback
+
+import numpy as np
+import torch
+
+from .bench import Case, read_json, write_json
+from .model import FishLM, ModelConfig
+from .train import TrainConfig, TokenStream, lr_schedule
+
+
+class Unsupported(RuntimeError):
+    pass
+
+
+class ResidentSampler:
+    """Same CPU-generated random offsets as TokenStream; gather on the GPU."""
+
+    def __init__(self, stream, device, max_mib):
+        if device != "cuda":
+            raise Unsupported("GPU-resident data requires CUDA")
+        required = len(stream.train) * 8  # int64 indices and values
+        free, _ = torch.cuda.mem_get_info()
+        cap = min(max_mib * 1024**2, free // 4)
+        if required > cap:
+            raise Unsupported(f"GPU data requires {required / 1024**2:.1f} MiB, cap {cap / 1024**2:.1f} MiB")
+        self.data = torch.from_numpy(np.asarray(stream.train, dtype=np.int64)).to(device)
+        self.offsets = torch.arange(stream.block_size + 1, device=device)
+        self.block_size = stream.block_size
+
+    def sample(self, batch_size, generator):
+        starts = torch.randint(0, len(self.data) - self.block_size,
+                               (batch_size,), generator=generator).to(self.data.device)
+        windows = self.data[starts[:, None] + self.offsets]
+        return windows[:, :-1].contiguous(), windows[:, 1:].contiguous()
+
+
+def run(req):
+    setup_start = time.perf_counter()
+    case = Case(**req["case"])
+    cfg = TrainConfig(**req["config"])
+    device = req["device"]
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            raise Unsupported("CUDA unavailable; install CUDA-enabled PyTorch")
+        if not torch.cuda.is_bf16_supported():
+            raise Unsupported("Phase A CUDA benchmark requires BF16 support")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    elif case.resident or case.compile_mode or case.attention == "flash":
+        raise Unsupported("case requires CUDA")
+    if cfg.mixed_loops or cfg.dropout != 0:
+        raise ValueError("fixed loops and zero dropout required")
+    if case.effective_batch != cfg.batch_size * cfg.grad_accum:
+        raise ValueError("effective batch must not change")
+    random.seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    if device == "cuda":
+        torch.cuda.manual_seed_all(cfg.seed)
+    stream = TokenStream(Path(cfg.data), cfg.block_size)
+    mc = ModelConfig(vocab_size=stream.meta["vocab_size"], block_size=cfg.block_size,
+                     dim=cfg.dim, n_heads=cfg.n_heads, n_prefix=cfg.n_prefix,
+                     n_core=cfg.n_core, n_suffix=cfg.n_suffix,
+                     dropout=cfg.dropout, default_loops=cfg.loops)
+    model = FishLM(mc).to(device)
+    fused = device == "cuda" and case.fused_adam
+    # Reference matches train.py; only the ablation explicitly forces foreach.
+    opt_kwargs = {"fused": fused}
+    if not case.fused_adam:
+        opt_kwargs["foreach"] = True
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr,
+                                  weight_decay=cfg.weight_decay, **opt_kwargs)
+    rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 1)
+    resident = ResidentSampler(stream, device, req["gpu_data_max_mib"]) if case.resident else None
+    autocast = lambda: torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else nullcontext()
+    attention_context = nullcontext
+    if case.attention == "flash":
+        try:
+            from torch.nn.attention import sdpa_kernel, SDPBackend
+        except ImportError as e:
+            raise Unsupported("forced SDPA backend requires newer PyTorch") from e
+        attention_context = lambda: sdpa_kernel(SDPBackend.FLASH_ATTENTION)
+    train_model = model
+    if case.compile_mode:
+        # Full graph: graph breaks or unsupported compilation become explicit errors,
+        # rather than silently being benchmarked as eager execution.
+        import torch._dynamo as dynamo
+        dynamo.config.suppress_errors = False
+        train_model = torch.compile(model, mode=case.compile_mode, fullgraph=True)
+    sync = torch.cuda.synchronize if device == "cuda" else lambda: None
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    sync()
+    setup_seconds = time.perf_counter() - setup_start
+    model.train()
+
+    def step(i):
+        optimizer.zero_grad(set_to_none=True)
+        total_loss = 0.0 if case.sync == "microbatch" else torch.zeros((), device=device)
+        for _ in range(case.grad_accum):
+            if resident is None:
+                x, y = stream.sample("train", case.batch_size, device, rng)
+            else:
+                x, y = resident.sample(case.batch_size, rng)
+            with autocast():
+                logits, loss = train_model(x, y, loops=cfg.loops)
+            if case.sync == "microbatch":
+                total_loss += float(loss.detach()) / case.grad_accum
+            else:
+                # Accumulate in FP32 on device; don't call .item() in this loop.
+                total_loss.add_(loss.detach().float() / case.grad_accum)
+            (loss / case.grad_accum).backward()
+            # Do not retain the output of a compiled/captured forward over the next call.
+            del logits, loss
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        for group in optimizer.param_groups:
+            group["lr"] = lr_schedule(cfg, i)
+        optimizer.step()
+        if case.sync in ("microbatch", "step"):
+            sync()
+        return total_loss
+
+    def value(loss):
+        v = float(loss)
+        if not math.isfinite(v):
+            raise FloatingPointError("nonfinite training or validation loss")
+        return v
+
+    # Keep the attention backend selection active in backward as well as forward.
+    with attention_context():
+        warmup_start = time.perf_counter()
+        first = step(0)
+        sync()
+        first_step_seconds = time.perf_counter() - warmup_start
+        value(first)
+        for i in range(1, req["warmup"]):
+            last = step(i)
+        sync()
+        if req["warmup"] > 1:
+            value(last)
+        warmup_seconds = time.perf_counter() - warmup_start
+        windows = []
+        done = 0
+        while done < req["steps"]:
+            count = min(req["window"], req["steps"] - done)
+            sync()
+            t0 = time.perf_counter()
+            for k in range(count):
+                last = step(req["warmup"] + done + k)
+            sync()  # essential: queued GPU work must finish before stopping the timer
+            elapsed = time.perf_counter() - t0
+            tokens = count * case.effective_batch * cfg.block_size
+            windows.append({"steps": count, "seconds": elapsed, "tokens": tokens,
+                            "tokens_per_second": tokens / elapsed, "last_loss": value(last)})
+            done += count
+            print(f"timed step {done}/{req['steps']}: {tokens / elapsed:,.0f} tok/s", flush=True)
+    allocated = torch.cuda.max_memory_allocated() / 1024**3 if device == "cuda" else 0.
+    reserved = torch.cuda.max_memory_reserved() / 1024**3 if device == "cuda" else 0.
+    # Evaluate the original eager network using the same validation shape, random
+    # offsets, backend and precision for every case (not a second compiled graph).
+    model.eval()
+    eval_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 100)
+    losses = []
+    with torch.no_grad():
+        for _ in range(cfg.eval_batches):
+            x, y = stream.sample("val", cfg.batch_size, device, eval_rng)
+            with autocast():
+                _, loss = model(x, y, loops=cfg.loops)
+            losses.append(value(loss))
+    sync()
+    seconds = sum(w["seconds"] for w in windows)
+    tokens = sum(w["tokens"] for w in windows)
+    hardware = {"torch": torch.__version__, "cuda_runtime": torch.version.cuda,
+                "cpu_threads": torch.get_num_threads(), "precision": "bf16" if device == "cuda" else "fp32"}
+    if device == "cuda":
+        props = torch.cuda.get_device_properties(0)
+        hardware.update(gpu=props.name, vram_bytes=props.total_memory,
+                        capability=list(torch.cuda.get_device_capability(0)))
+    return dict(status="ok", case=asdict(case), hardware=hardware, parameters=model.count_parameters(),
+                effective_layers=model.description(cfg.loops)["effective_layers"],
+                setup_seconds=setup_seconds, first_step_seconds=first_step_seconds,
+                warmup_seconds=warmup_seconds, timed_seconds=seconds, timed_tokens=tokens,
+                total_training_tokens=(req["warmup"] + req["steps"]) * case.effective_batch * cfg.block_size,
+                tokens_per_second=tokens / seconds, peak_allocated_gib=allocated,
+                peak_reserved_gib=reserved, val_loss=sum(losses) / len(losses),
+                train_loss=windows[-1]["last_loss"], windows=windows)
+
+
+def main():
+    req = read_json(sys.argv[1])
+    try:
+        result = run(req)
+    except Unsupported as e:
+        result = {"status": "skipped", "reason": str(e)}
+    except Exception as e:
+        traceback.print_exc()
+        reason = f"{type(e).__name__}: {e}"
+        # Some Inductor failures wrap CUDA OOM in a backend exception.
+        oom = isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower()
+        result = {"status": "oom" if oom else "error", "reason": reason[:1000]}
+    write_json(Path(req["result"]), result)
+    return 0 if result["status"] in ("ok", "skipped") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
