@@ -29,6 +29,15 @@ class Optimizers:
         for o in self.optimizers: o.zero_grad(**kwargs)
     def step(self):
         for o in self.optimizers: o.step()
+    def prepare(self, i, cfg):
+        from .train import lr_schedule
+        from .phase_b11 import group_lr
+        if hasattr(self, "switch_at") and i >= self.switch_at and self.replacement is not None:
+            self.optimizers[-1] = self.replacement
+            self.param_groups = [g for o in self.optimizers for g in o.param_groups]
+            self.replacement = None
+        for g in self.param_groups:
+            g["lr"] = group_lr(g, cfg, i, lr_schedule(cfg,i))
 
 def build_optimizer(model, cfg, spec, opt_kwargs):
     import torch
@@ -54,13 +63,23 @@ def build_optimizer(model, cfg, spec, opt_kwargs):
             adjust_lr_fn="match_rms_adamw")
         for g in mu.param_groups: g["lr_factor"] = spec["muon_lr"]/cfg.lr
         opts.append(mu)
-    return Optimizers(opts)
+    result = Optimizers(opts)
+    if matrices:
+        for g in mu.param_groups:
+            g["muon_peak"] = spec["muon_lr"]
+            if "decay_end" in spec: g["decay_end"] = spec["decay_end"]
+            if "muon_floor" in spec: g["muon_floor"] = spec["muon_floor"]
+        if "switch_at" in spec:
+            result.switch_at = spec["switch_at"]
+            result.replacement = torch.optim.AdamW(matrices, lr=cfg.lr, weight_decay=cfg.weight_decay, **opt_kwargs)
+    return result
 
-def main(argv=None):
+def main(argv=None, cases_registry=None):
+    registry = CASES if cases_registry is None else cases_registry
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/4060-byte.json")
     p.add_argument("--out",type=Path,default=Path("runs/phase-b1"))
-    p.add_argument("--cases",default=",".join(CASES))
+    p.add_argument("--cases",default=",".join(registry))
     p.add_argument("--precisions",default="fused_all,residual_bf16")
     p.add_argument("--seeds",default="1337,1338")
     p.add_argument("--steps",type=int,default=700)
@@ -68,12 +87,16 @@ def main(argv=None):
     p.add_argument("--timeout",type=int,default=1200)
     p.add_argument("--profile",action="store_true")
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--match-horizon",action="store_true")
+    p.add_argument("--data",default=None)
     a=p.parse_args(argv)
     cfg=read_json(a.config)
+    if a.data: cfg["data"]=a.data
+    if a.match_horizon: cfg["steps"]=a.steps+a.warmup+2*int(a.profile)
     names=a.cases.split(","); precisions=a.precisions.split(",")
     seeds=list(map(int,a.seeds.split(",")))
     effective=cfg["batch_size"]*cfg["grad_accum"]
-    if any(n not in CASES for n in names) or any(v not in ("fused_all","residual_bf16","residual_fp8_full","bf16") for v in precisions):
+    if any(n not in registry for n in names) or any(v not in ("fused_all","residual_bf16","residual_fp8_full","bf16") for v in precisions):
         p.error("unknown case or precision")
     if min(a.steps,a.warmup,a.timeout)<1 or a.steps+a.warmup+2*int(a.profile)>cfg["steps"]:
         p.error("invalid step budget")
@@ -89,7 +112,7 @@ def main(argv=None):
     targets=(2.2,2.,1.8,1.6)
     report=dict(config=cfg,git=capture(["git","rev-parse","HEAD"]),
         dataset_hashes={n:sha256(data/n) for n in ("meta.json","train.bin","val.bin")},
-        steps=a.steps,warmup=a.warmup,optimizer_specs={n:CASES[n] for n in names},runs=[])
+        steps=a.steps,warmup=a.warmup,optimizer_specs={n:registry[n] for n in names},runs=[])
     for n,v,s,b in cases:
         name=f"{n}-{v}-s{s}"; d=out/name; d.mkdir()
         case=Case(name,None,b,effective//b,sync="window",compile_mode="default")
