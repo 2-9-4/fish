@@ -1,0 +1,20 @@
+{
+  "data": "data/tinyshakespeare",
+  "out": "runs/smoke",
+  "device": "auto",
+  "steps": 5,
+  "batch_size": 2,
+  "grad_accum": 1,
+  "block_size": 32,
+  "dim": 64,
+  "n_heads": 4,
+  "n_prefix": 1,
+  "n_core": 1,
+  "n_suffix": 1,
+  "eval_interval": 5,
+  "eval_batches": 2,
+  "log_interval": 1,
+  "warmup_steps": 2,
+  "lr": 0.001,
+  "min_lr": 0.0001
+}
