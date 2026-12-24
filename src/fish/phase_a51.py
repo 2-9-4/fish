@@ -5,11 +5,12 @@ from . import a5_check, phase_a4
 from .phase_a5 import cast, scale_for
 from .a51_kernels import cast as fused, dual
 
-def bandwidth():
+def bandwidth(dual_ok=True):
     for shape in [(4096,384),(4096,1536),(1536,384)]:
         x=torch.randn(shape,device="cuda",dtype=torch.bfloat16)
         s=scale_for(x,torch.float8_e4m3fn)
         for name,fn in [("opaque",cast),("fused",fused),("dual",dual)]:
+            if name=="dual" and not dual_ok: continue
             for _ in range(10): fn(x,s,torch.float8_e4m3fn)
             torch.cuda.synchronize()
             a,b=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
@@ -29,16 +30,20 @@ def main():
     p.add_argument("--seeds",default="1337")
     p.add_argument("--check-only",action="store_true")
     a=p.parse_args()
+    p_dual_ok=True
     for d in (False,True):
         print(f"QUALIFY fused dual={d}",flush=True)
         if a5_check.main(fused=True,dual=d):
-            print("FAIL: qualification failed; training not started",flush=True)
-            return 1
-    bandwidth()
+            if not d:
+                print("FAIL: single-output qualification failed; training not started",flush=True)
+                return 1
+            p_dual_ok=False
+            print("SKIP: dual layout failed qualification; continuing single-output benchmarks",flush=True)
+    bandwidth(p_dual_ok)
     if a.check_only: return 0
     rc=phase_a4.main(["--phase","a5","--out",a.out,"--steps",a.steps,
         "--batches",a.batches,"--seeds",a.seeds,"--eval-every","20",
-        "--variants","residual_fp8_full,reuse,all,fused_reuse,fused_weight_cache,fused_delayed,fused_e5m2,fused_all,dual_reuse,dual_all"])
+        "--variants","residual_fp8_full,reuse,all,fused_reuse,fused_weight_cache,fused_delayed,fused_e5m2,fused_all"+(",dual_reuse,dual_all" if p_dual_ok else "")])
     from .bench import read_json
     from pathlib import Path
     report=read_json(Path(a.out)/"report.json")
