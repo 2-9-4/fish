@@ -73,6 +73,9 @@ def run(req):
                      n_core=cfg.n_core, n_suffix=cfg.n_suffix,
                      dropout=cfg.dropout, default_loops=cfg.loops)
     model = FishLM(mc).to(device)
+    if req.get("variant"):
+        from .phase_a3 import configure_model
+        configure_model(model, req["variant"])
     fused = device == "cuda" and case.fused_adam
     # Reference matches train.py; only the ablation explicitly forces foreach.
     opt_kwargs = {"fused": fused}
@@ -189,8 +192,21 @@ def run(req):
             print(f"timed step {done}/{req['steps']}: {tokens / elapsed:,.0f} tok/s", flush=True)
     allocated = torch.cuda.max_memory_allocated() / 1024**3 if device == "cuda" else 0.
     reserved = torch.cuda.max_memory_reserved() / 1024**3 if device == "cuda" else 0.
+    # Evaluate the original eager network using the same validation shape, random
+    # offsets, backend and precision for every case (not a second compiled graph).
+    model.eval()
+    eval_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 100)
+    losses = []
+    with torch.no_grad():
+        for _ in range(cfg.eval_batches):
+            x, y = stream.sample("val", cfg.batch_size, device, eval_rng)
+            with autocast():
+                _, loss = model(x, y, loops=cfg.loops)
+            losses.append(value(loss))
+    sync()
     diagnostics = {}
     if req.get("profile") and device == "cuda":
+        model.train()
         from collections import defaultdict
         with attention_context():
             profiling = True
@@ -209,18 +225,6 @@ def run(req):
                 sync()
             prof.export_chrome_trace(str(Path(req["result"]).with_name("trace.json")))
             diagnostics["operators"] = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=40)
-    # Evaluate the original eager network using the same validation shape, random
-    # offsets, backend and precision for every case (not a second compiled graph).
-    model.eval()
-    eval_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 100)
-    losses = []
-    with torch.no_grad():
-        for _ in range(cfg.eval_batches):
-            x, y = stream.sample("val", cfg.batch_size, device, eval_rng)
-            with autocast():
-                _, loss = model(x, y, loops=cfg.loops)
-            losses.append(value(loss))
-    sync()
     seconds = sum(w["seconds"] for w in windows)
     tokens = sum(w["tokens"] for w in windows)
     hardware = {"torch": torch.__version__, "cuda_runtime": torch.version.cuda,
