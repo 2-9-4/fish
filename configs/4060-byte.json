@@ -1,0 +1,22 @@
+{
+  "data": "data/tinyshakespeare",
+  "out": "runs/4060-byte-baseline",
+  "device": "auto",
+  "seed": 1337,
+  "steps": 1000,
+  "batch_size": 16,
+  "grad_accum": 4,
+  "block_size": 256,
+  "dim": 384,
+  "n_heads": 6,
+  "n_prefix": 2,
+  "n_core": 2,
+  "n_suffix": 2,
+  "loops": 1,
+  "eval_interval": 100,
+  "eval_batches": 20,
+  "log_interval": 10,
+  "warmup_steps": 50,
+  "lr": 0.0006,
+  "min_lr": 0.00006
+}
