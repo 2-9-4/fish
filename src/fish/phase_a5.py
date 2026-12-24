@@ -11,9 +11,15 @@ def scale_for(x, dtype):
     limit = 57344.0 if dtype == torch.float8_e5m2 else 448.0
     return (x.float().abs().amax() / limit).clamp_min(1e-12)
 
-def cast(x, scale, dtype):
+@torch.library.custom_op("fish_a5::quantize", mutates_args=())
+def cast(x: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     limit = 57344.0 if dtype == torch.float8_e5m2 else 448.0
     return (x.float() / scale).clamp(-limit, limit).to(dtype)
+
+@cast.register_fake
+def _(x, scale, dtype):
+    return torch.empty_like(x, dtype=dtype)
+
 
 def mm(a, b, sa, sb):
     return torch._scaled_mm(a, b.T, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
