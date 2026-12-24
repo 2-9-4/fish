@@ -100,7 +100,13 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, default=1200)
     p.add_argument("--no-profile", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--phase", choices=["a4","a5"], default="a4")
+    p.add_argument("--eval-every", type=int, default=0)
+    p.add_argument("--targets", default="2.0,1.8,1.6,1.4")
     a = p.parse_args(argv)
+    targets = [float(x) for x in a.targets.split(",")]
+    if a.eval_every < 0 or (a.eval_every and a.eval_every % 20):
+        p.error("eval interval must be a nonnegative multiple of 20")
     cfg = read_json(a.config)
     batches = [int(x) for x in a.batches.split(",")]
     seeds = [int(x) for x in a.seeds.split(",")]
@@ -108,7 +114,7 @@ def main(argv=None):
     effective = cfg["batch_size"] * cfg["grad_accum"]
     if min(batches+[a.steps,a.warmup,a.timeout]) < 1 or any(effective%b for b in batches):
         p.error("positive sizes and batches dividing effective batch required")
-    if a.steps+a.warmup+2 > cfg["steps"]:
+    if a.steps+a.warmup+(0 if a.no_profile else 2) > cfg["steps"]:
         p.error("increase config steps or reduce benchmark steps")
     if len(set(batches))!=len(batches) or len(set(seeds))!=len(seeds) or len(set(variants))!=len(variants):
         p.error("duplicate cases")
@@ -133,7 +139,7 @@ def main(argv=None):
             req = dict(case=asdict(case),config=dict(cfg,seed=seed),device="cuda",
                        steps=a.steps,warmup=a.warmup,window=20,gpu_data_max_mib=256,
                        result=str(d/"result.json"),profile=not a.no_profile and seed==seeds[0] and b==16,
-                       variant="a4:"+v)
+                       variant=a.phase+":"+v,eval_every=a.eval_every)
             write_json(d/"request.json",req)
             status,rc,elapsed = launch(d/"request.json",d/"worker.log",a.timeout,d/"cache")
             r = read_json(req["result"]) if Path(req["result"]).exists() else dict(status="error",reason=f"exit {rc}")
@@ -143,6 +149,7 @@ def main(argv=None):
             if (d/"trace.json").exists():
                 try: r["trace"]=trace_summary(d/"trace.json")
                 except Exception as e: r["trace_error"]=str(e)
+            r["time_to_target"] = {str(t):next((p for p in r.get("convergence",[]) if p["val_loss"]<=t),None) for t in targets}
             report["runs"].append(r)
             report["summary"]=[]
             for mb,var in cases:
