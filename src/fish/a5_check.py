@@ -3,13 +3,14 @@ import torch
 from .phase_a4 import FP8Linear
 from .phase_a5 import ReuseLinear, scale_for, cast
 
-def candidate(x,w,reuse,e5):
+def candidate(x,w,reuse,e5,fused=False,dual=False):
     b=w.detach().to(torch.bfloat16)
     s=scale_for(b,torch.float8_e4m3fn)
-    q=cast(b,s,torch.float8_e4m3fn)
-    return ReuseLinear.apply(x,w,q,q.T.contiguous(),s,reuse,e5)
+    from .a51_kernels import cast as fused_cast
+    q=(fused_cast if fused else cast)(b,s,torch.float8_e4m3fn)
+    return ReuseLinear.apply(x,w,q,q.T.contiguous(),s,reuse,e5,fused,dual)
 
-def main():
+def main(fused=False,dual=False):
     torch.manual_seed(1337)
     failures=0
     passed=0
@@ -32,7 +33,7 @@ def main():
                 before=failures
                 label_case=f'{m}x{k}x{n} | {"compiled" if compiled else "eager"} | {"E5M2" if e5 else "E4M3"} | reuse={reuse}'
                 try:
-                    fn=lambda a,b: candidate(a,b,reuse,e5)
+                    fn=lambda a,b: candidate(a,b,reuse,e5,fused,dual)
                     if compiled:
                         torch._dynamo.reset()
                         fn=torch.compile(fn,fullgraph=True)
