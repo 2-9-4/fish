@@ -36,8 +36,12 @@ class Optimizers:
             self.optimizers[-1] = self.replacement
             self.param_groups = [g for o in self.optimizers for g in o.param_groups]
             self.replacement = None
+        base = lr_schedule(cfg,i)
+        if getattr(self, "schedule", None) == "wsd":
+            from .phase_b2 import wsd
+            base = wsd(cfg,i)
         for g in self.param_groups:
-            g["lr"] = group_lr(g, cfg, i, lr_schedule(cfg,i))
+            g["lr"] = group_lr(g, cfg, i, base)
 
 def build_optimizer(model, cfg, spec, opt_kwargs):
     import torch
@@ -51,9 +55,15 @@ def build_optimizer(model, cfg, spec, opt_kwargs):
         matrices = list({id(p):p for p in matrices}.values())
     ids = {id(p) for p in matrices}
     other = [p for p in model.parameters() if p.requires_grad and id(p) not in ids]
-    opts = [torch.optim.AdamW(other, lr=cfg.lr*factor,
+    embedding_factor = spec.get("embedding_factor", 1.)
+    embeddings = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
+    groups = [{"params": other, "lr_factor": factor}]
+    if embedding_factor != 1.:
+        groups = [{"params": [p for p in other if id(p) not in embeddings], "lr_factor": factor},
+                  {"params": [p for p in other if id(p) in embeddings], "lr_factor": factor*embedding_factor}]
+    opts = [torch.optim.AdamW(groups, lr=cfg.lr*factor,
                              weight_decay=cfg.weight_decay, **opt_kwargs)]
-    for g in opts[0].param_groups: g["lr_factor"] = factor
+    for g in opts[0].param_groups: g["lr"] = cfg.lr*g["lr_factor"]
     if matrices:
         if not hasattr(torch.optim, "Muon"):
             raise RuntimeError("This PyTorch build lacks torch.optim.Muon")
@@ -64,6 +74,7 @@ def build_optimizer(model, cfg, spec, opt_kwargs):
         for g in mu.param_groups: g["lr_factor"] = spec["muon_lr"]/cfg.lr
         opts.append(mu)
     result = Optimizers(opts)
+    result.schedule = spec.get("schedule")
     if matrices:
         for g in mu.param_groups:
             g["muon_peak"] = spec["muon_lr"]
