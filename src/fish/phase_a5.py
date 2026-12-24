@@ -8,10 +8,11 @@ VARIANTS = ("bf16", "residual_bf16", "residual_fp8_full", "reuse",
             "weight_cache", "delayed", "e5m2", "all")
 
 def scale_for(x, dtype):
-    return (x.float().abs().amax() / torch.finfo(dtype).max).clamp_min(1e-12)
+    limit = 57344.0 if dtype == torch.float8_e5m2 else 448.0
+    return (x.float().abs().amax() / limit).clamp_min(1e-12)
 
 def cast(x, scale, dtype):
-    limit = torch.finfo(dtype).max
+    limit = 57344.0 if dtype == torch.float8_e5m2 else 448.0
     return (x.float() / scale).clamp(-limit, limit).to(dtype)
 
 def mm(a, b, sa, sb):
@@ -39,11 +40,11 @@ class ReuseLinear(torch.autograd.Function):
         qg = cast(g, sg, dtype)
         # cuBLAS requires row-major operands before transposing B.
         # Reuse the scale and quantized values; materialize alternate layouts.
-        qgt = qg.T.contiguous() if ctx.reuse else cast(g.T.contiguous(), scale_for(g, dtype), dtype)
-        qat = qa.T.contiguous() if ctx.reuse else cast(a.T.contiguous(), scale_for(a, torch.float8_e4m3fn), torch.float8_e4m3fn)
+        qgt = qg.T.contiguous() if ctx.reuse else cast(g.T.contiguous(), sg, dtype)
+        qat = qa.T.contiguous() if ctx.reuse else cast(a.T.contiguous(), sa, torch.float8_e4m3fn)
         dx = mm(qg, qwt, sg, sw)
         dw = mm(qgt, qat, sg, sa)
-        return dx.reshape(ctx.shape), dw, None, None, None, None, None
+        return dx.reshape(ctx.shape), dw.float(), None, None, None, None, None
 
 def configure_model(model, variant):
     if variant not in VARIANTS:
