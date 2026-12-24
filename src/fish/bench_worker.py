@@ -73,9 +73,13 @@ def run(req):
                      n_core=cfg.n_core, n_suffix=cfg.n_suffix,
                      dropout=cfg.dropout, default_loops=cfg.loops)
     model = FishLM(mc).to(device)
+    refresh = lambda: None
     if req.get("variant"):
         variant = req["variant"]
-        if variant.startswith("a4:"):
+        if variant.startswith("a5:"):
+            from .phase_a5 import configure_model
+            refresh = configure_model(model, variant[3:])
+        elif variant.startswith("a4:"):
             from .phase_a4 import configure_model
             configure_model(model, variant[3:])
         else:
@@ -156,6 +160,7 @@ def run(req):
         for group in optimizer.param_groups:
             group["lr"] = lr_schedule(cfg, i)
         optimizer.step()
+        refresh()
         mark("optimizer_end")
         if case.sync in ("microbatch", "step"):
             sync()
@@ -167,6 +172,22 @@ def run(req):
             raise FloatingPointError("nonfinite training or validation loss")
         return v
 
+    def evaluate():
+        model.eval()
+        eval_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 100)
+        losses = []
+        with torch.no_grad():
+            for _ in range(cfg.eval_batches):
+                x, y = stream.sample("val", cfg.batch_size, device, eval_rng)
+                with autocast():
+                    _, loss = model(x, y, loops=cfg.loops)
+                losses.append(value(loss))
+        sync()
+        model.train()
+        return sum(losses)/len(losses)
+
+    convergence = []
+    eval_seconds = 0.
     # Keep the attention backend selection active in backward as well as forward.
     with attention_context():
         warmup_start = time.perf_counter()
@@ -194,21 +215,18 @@ def run(req):
             windows.append({"steps": count, "seconds": elapsed, "tokens": tokens,
                             "tokens_per_second": tokens / elapsed, "last_loss": value(last)})
             done += count
+            interval = req.get("eval_every", 0)
+            if interval and (done % interval == 0 or done == req["steps"]):
+                t_eval = time.perf_counter()
+                loss = evaluate()
+                eval_seconds += time.perf_counter()-t_eval
+                convergence.append(dict(step=req["warmup"]+done, val_loss=loss,
+                    training_seconds=warmup_seconds+sum(w["seconds"] for w in windows),
+                    wall_seconds=time.perf_counter()-setup_start))
             print(f"timed step {done}/{req['steps']}: {tokens / elapsed:,.0f} tok/s", flush=True)
     allocated = torch.cuda.max_memory_allocated() / 1024**3 if device == "cuda" else 0.
     reserved = torch.cuda.max_memory_reserved() / 1024**3 if device == "cuda" else 0.
-    # Evaluate the original eager network using the same validation shape, random
-    # offsets, backend and precision for every case (not a second compiled graph).
-    model.eval()
-    eval_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 100)
-    losses = []
-    with torch.no_grad():
-        for _ in range(cfg.eval_batches):
-            x, y = stream.sample("val", cfg.batch_size, device, eval_rng)
-            with autocast():
-                _, loss = model(x, y, loops=cfg.loops)
-            losses.append(value(loss))
-    sync()
+    losses = [evaluate()]
     diagnostics = {}
     if req.get("profile") and device == "cuda":
         model.train()
@@ -245,7 +263,7 @@ def run(req):
                 total_training_tokens=(req["warmup"] + req["steps"]) * case.effective_batch * cfg.block_size,
                 tokens_per_second=tokens / seconds, peak_allocated_gib=allocated,
                 peak_reserved_gib=reserved, val_loss=sum(losses) / len(losses),
-                train_loss=windows[-1]["last_loss"], windows=windows, diagnostics=diagnostics)
+                train_loss=windows[-1]["last_loss"], windows=windows, diagnostics=diagnostics, convergence=convergence, eval_seconds=eval_seconds)
 
 
 def main():
