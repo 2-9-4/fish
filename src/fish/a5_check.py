@@ -28,7 +28,9 @@ def main():
             for compiled in (False,True):
                 try:
                     fn=lambda a,b: candidate(a,b,reuse,e5)
-                    if compiled: fn=torch.compile(fn,fullgraph=True)
+                    if compiled:
+                        torch._dynamo.reset()
+                        fn=torch.compile(fn,fullgraph=True)
                     out=run(fn)
                     stats=[]
                     for label,r,v in zip(("y","dx","dw"),ref,out):
