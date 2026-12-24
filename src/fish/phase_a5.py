@@ -21,17 +21,27 @@ def _(x, scale, dtype):
     return torch.empty_like(x, dtype=dtype)
 
 
+from .a51_kernels import cast as fused_cast, dual as fused_dual
+
+
 def mm(a, b, sa, sb):
     return torch._scaled_mm(a, b.T, scale_a=sa, scale_b=sb, out_dtype=torch.bfloat16)
 
 class ReuseLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w, qw, qwt, sw, reuse, e5):
+    def forward(ctx, x, w, qw, qwt, sw, reuse, e5, fused, dual):
         dtype = torch.float8_e4m3fn
         a = x.to(torch.bfloat16).reshape(-1, x.shape[-1])
         sa = scale_for(a, dtype)
-        qa = cast(a, sa, dtype)
-        ctx.save_for_backward(a, qa, sa, w, qwt, sw)
+        convert = fused_cast if fused else cast
+        if dual:
+            qa, qat = fused_dual(a, sa, dtype)
+        else:
+            qa = convert(a, sa, dtype)
+            qat = qa
+        ctx.fused = fused
+        ctx.dual = dual
+        ctx.save_for_backward(a, qa, sa, w, qwt, sw, qat)
         ctx.shape = x.shape
         ctx.reuse = reuse
         ctx.e5 = e5
@@ -39,20 +49,28 @@ class ReuseLinear(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        a, qa, sa, w, qwt, sw = ctx.saved_tensors
+        a, qa, sa, w, qwt, sw, qat_saved = ctx.saved_tensors
         dtype = torch.float8_e5m2 if ctx.e5 else torch.float8_e4m3fn
         g = dy.reshape(-1, dy.shape[-1]).to(torch.bfloat16)
         sg = scale_for(g, dtype)
-        qg = cast(g, sg, dtype)
+        convert = fused_cast if ctx.fused else cast
+        if ctx.dual:
+            qg, qgt = fused_dual(g, sg, dtype)
+        else:
+            qg = convert(g, sg, dtype)
+            qgt = qg.T.contiguous() if ctx.reuse else convert(g.T.contiguous(), sg, dtype)
         # cuBLAS requires row-major operands before transposing B.
         # Reuse the scale and quantized values; materialize alternate layouts.
-        qgt = qg.T.contiguous() if ctx.reuse else cast(g.T.contiguous(), sg, dtype)
-        qat = qa.T.contiguous() if ctx.reuse else cast(a.T.contiguous(), sa, torch.float8_e4m3fn)
+        qat = qat_saved if ctx.dual else (qa.T.contiguous() if ctx.reuse else convert(a.T.contiguous(), sa, torch.float8_e4m3fn))
         dx = mm(qg, qwt, sg, sw)
         dw = mm(qgt, qat, sg, sa)
-        return dx.reshape(ctx.shape), dw.float(), None, None, None, None, None
+        return dx.reshape(ctx.shape), dw.float(), None, None, None, None, None, None, None
 
 def configure_model(model, variant):
+    fused = variant.startswith("fused_") or variant.startswith("dual_")
+    dual = variant.startswith("dual_")
+    variant = variant.removeprefix("fused_").removeprefix("dual_")
+    convert = fused_cast if fused else cast
     if variant not in VARIANTS:
         raise ValueError(variant)
     if variant in VARIANTS[:3]:
@@ -70,7 +88,7 @@ def configure_model(model, variant):
     for m in layers:
         w = m.weight.detach().to(torch.bfloat16)
         m.register_buffer("_a5_scale", scale_for(w,dtype), persistent=False)
-        m.register_buffer("_a5_qw", cast(w,m._a5_scale,dtype), persistent=False)
+        m.register_buffer("_a5_qw", convert(w,m._a5_scale,dtype), persistent=False)
         m.register_buffer("_a5_qwt", m._a5_qw.T.contiguous(), persistent=False)
         def forward(self,x):
             if cache:
@@ -78,9 +96,9 @@ def configure_model(model, variant):
             else:
                 w = self.weight.detach().to(torch.bfloat16)
                 sw = scale_for(w,dtype)
-                qw = cast(w,sw,dtype)
+                qw = convert(w,sw,dtype)
                 qwt = qw.T.contiguous()
-            return ReuseLinear.apply(x,self.weight,qw,qwt,sw,reuse,e5)
+            return ReuseLinear.apply(x,self.weight,qw,qwt,sw,reuse,e5,fused,dual)
         m.forward = types.MethodType(forward,m)
     @torch.no_grad()
     def refresh():
@@ -92,7 +110,7 @@ def configure_model(model, variant):
             # Delayed scaling uses previous optimizer step's amax.
             used = m._a5_previous if delayed and hasattr(m,"_a5_previous") else current
             m._a5_scale.copy_(used)
-            m._a5_qw.copy_(cast(w,used,dtype))
+            m._a5_qw.copy_(convert(w,used,dtype))
             m._a5_qwt.copy_(m._a5_qw.T)
             m._a5_previous = current
     return refresh
