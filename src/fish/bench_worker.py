@@ -160,8 +160,11 @@ def run(req):
             mark("backward_end")
         mark("optimizer_start")
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        for group in optimizer.param_groups:
-            group["lr"] = lr_schedule(cfg, i) * group.get("lr_factor", 1.)
+        if hasattr(optimizer, "prepare"):
+            optimizer.prepare(i, cfg)
+        else:
+            for group in optimizer.param_groups:
+                group["lr"] = lr_schedule(cfg, i) * group.get("lr_factor", 1.)
         optimizer.step()
         refresh()
         mark("optimizer_end")
