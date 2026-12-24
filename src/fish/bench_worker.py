@@ -104,16 +104,36 @@ def run(req):
     setup_seconds = time.perf_counter() - setup_start
     model.train()
 
+    stable_grad = case.compile_mode == "reduce-overhead"
+    if stable_grad:
+        for p in model.parameters():
+            if p.requires_grad:
+                p.grad = torch.zeros_like(p)
+    profiling = False
+    events = []
+    def mark(name):
+        if profiling:
+            e = torch.cuda.Event(enable_timing=True)
+            e.record()
+            events.append((name, e))
+
     def step(i):
-        optimizer.zero_grad(set_to_none=True)
+        mark("zero_start")
+        optimizer.zero_grad(set_to_none=not stable_grad)
+        mark("zero_end")
         total_loss = 0.0 if case.sync == "microbatch" else torch.zeros((), device=device)
         for _ in range(case.grad_accum):
+            mark("data_start")
             if resident is None:
                 x, y = stream.sample("train", case.batch_size, device, rng)
             else:
                 x, y = resident.sample(case.batch_size, rng)
+            mark("data_end")
+            mark("forward_start")
             with autocast():
                 logits, loss = train_model(x, y, loops=cfg.loops)
+            mark("forward_end")
+            mark("backward_start")
             if case.sync == "microbatch":
                 total_loss += float(loss.detach()) / case.grad_accum
             else:
@@ -122,10 +142,13 @@ def run(req):
             (loss / case.grad_accum).backward()
             # Do not retain the output of a compiled/captured forward over the next call.
             del logits, loss
+            mark("backward_end")
+        mark("optimizer_start")
         torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         for group in optimizer.param_groups:
             group["lr"] = lr_schedule(cfg, i)
         optimizer.step()
+        mark("optimizer_end")
         if case.sync in ("microbatch", "step"):
             sync()
         return total_loss
@@ -166,6 +189,26 @@ def run(req):
             print(f"timed step {done}/{req['steps']}: {tokens / elapsed:,.0f} tok/s", flush=True)
     allocated = torch.cuda.max_memory_allocated() / 1024**3 if device == "cuda" else 0.
     reserved = torch.cuda.max_memory_reserved() / 1024**3 if device == "cuda" else 0.
+    diagnostics = {}
+    if req.get("profile") and device == "cuda":
+        from collections import defaultdict
+        with attention_context():
+            profiling = True
+            step(req["warmup"] + req["steps"])
+            sync()
+            profiling = False
+            totals = defaultdict(float)
+            for (start, a), (end, b) in zip(events[::2], events[1::2]):
+                if start.removesuffix("_start") != end.removesuffix("_end"):
+                    raise RuntimeError("unmatched profiling markers")
+                totals[start.removesuffix("_start")] += a.elapsed_time(b)
+            diagnostics["stage_ms"] = dict(totals)
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                    torch.profiler.ProfilerActivity.CUDA]) as prof:
+                step(req["warmup"] + req["steps"] + 1)
+                sync()
+            prof.export_chrome_trace(str(Path(req["result"]).with_name("trace.json")))
+            diagnostics["operators"] = prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=40)
     # Evaluate the original eager network using the same validation shape, random
     # offsets, backend and precision for every case (not a second compiled graph).
     model.eval()
@@ -193,7 +236,7 @@ def run(req):
                 total_training_tokens=(req["warmup"] + req["steps"]) * case.effective_batch * cfg.block_size,
                 tokens_per_second=tokens / seconds, peak_allocated_gib=allocated,
                 peak_reserved_gib=reserved, val_loss=sum(losses) / len(losses),
-                train_loss=windows[-1]["last_loss"], windows=windows)
+                train_loss=windows[-1]["last_loss"], windows=windows, diagnostics=diagnostics)
 
 
 def main():
