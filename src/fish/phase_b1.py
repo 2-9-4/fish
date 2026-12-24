@@ -119,7 +119,7 @@ def main(argv=None, cases_registry=None):
         req=dict(case=asdict(case),config=dict(cfg,seed=s),device="cuda",
             steps=a.steps,warmup=a.warmup,window=20,gpu_data_max_mib=256,
             result=str(d/"result.json"),profile=a.profile,variant="a5:"+v,
-            eval_every=20,optimizer=CASES[n])
+            eval_every=20,optimizer=registry[n])
         write_json(d/"request.json",req)
         status,rc,elapsed=launch(d/"request.json",d/"worker.log",a.timeout,d/"cache")
         r=read_json(req["result"]) if Path(req["result"]).exists() else dict(status="error",reason=f"exit {rc}")
