@@ -86,6 +86,7 @@ def main(argv=None, cases_registry=None):
         if "switch_fraction" in opt: opt["switch_at"]=round(opt.pop("switch_fraction")*total)
         local=dict(cfg,seed=s,steps=total,batch_size=a.microbatch,grad_accum=batches[0],
                    warmup_steps=min(total-1, spec.get("warmup_steps", round(total*spec.get("warmup_fraction",50/720)))))
+        local.update(spec.get("architecture", {}))
         if "weight_decay" in spec: local["weight_decay"]=spec["weight_decay"]
         name=f"{n}-s{s}"; d=out/name; d.mkdir()
         case=Case(name,None,a.microbatch,batches[0],sync="window",compile_mode="default")
@@ -93,6 +94,7 @@ def main(argv=None, cases_registry=None):
                  window=interval,eval_every=interval,eval_batch_size=16,batch_plan=batches,
                  gpu_data_max_mib=256,result=str(d/"result.json"),profile=False,
                  variant="a5:"+a.precision,optimizer=opt)
+        if "eval_loops" in spec: req["eval_loops"] = spec["eval_loops"]
         write_json(d/"request.json",req)
         status,rc,elapsed=launch(d/"request.json",d/"worker.log",a.timeout,d/"cache")
         r=read_json(req["result"]) if Path(req["result"]).exists() else dict(status="error",reason=f"exit {rc}")
@@ -112,6 +114,7 @@ def main(argv=None, cases_registry=None):
         good=[r for r in report["runs"] if r["experiment"]==n and r["status"]=="ok"]
         if not good: continue
         row=dict(experiment=n,completed=len(good),throughput=statistics.mean(r["tokens_per_second"] for r in good),
+                 parameters=good[0]["parameters"],effective_layers=good[0]["effective_layers"],
                  best_loss=statistics.mean(r["best"]["val_loss"] for r in good),final_loss=statistics.mean(r["val_loss"] for r in good),targets={})
         for t in targets:
             hits=[r["time_to_target"][str(t)] for r in good if r["time_to_target"][str(t)] is not None]
