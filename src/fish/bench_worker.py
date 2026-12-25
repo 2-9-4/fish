@@ -187,7 +187,7 @@ def run(req):
             raise FloatingPointError("nonfinite training or validation loss")
         return v
 
-    def evaluate():
+    def evaluate(loops=None):
         model.eval()
         eval_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 100)
         losses = []
@@ -195,7 +195,7 @@ def run(req):
             for _ in range(cfg.eval_batches):
                 x, y = stream.sample("val", req.get("eval_batch_size", cfg.batch_size), device, eval_rng)
                 with autocast():
-                    _, loss = model(x, y, loops=cfg.loops)
+                    _, loss = model(x, y, loops=cfg.loops if loops is None else loops)
                 losses.append(value(loss))
         sync()
         model.train()
@@ -244,6 +244,15 @@ def run(req):
     reserved = torch.cuda.max_memory_reserved() / 1024**3 if device == "cuda" else 0.
     losses = [evaluate()]
     diagnostics = {}
+    if req.get('eval_loops'):
+        diagnostics['depth_eval'] = {}
+        for depth in req['eval_loops']:
+            t = time.perf_counter()
+            try:
+                loss = evaluate(depth)
+                diagnostics['depth_eval'][str(depth)] = dict(val_loss=loss, seconds=time.perf_counter()-t)
+            except FloatingPointError as e:
+                diagnostics['depth_eval'][str(depth)] = dict(error=str(e))
     if req.get("profile") and device == "cuda":
         model.train()
         from collections import defaultdict
