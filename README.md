@@ -2,7 +2,11 @@
 
 Small-scale PyTorch language-model training experiments for an 8 GB GPU, with Dory-inspired shared recurrent transformer layers.
 
-**Not an exact Dory reproduction.** No giant corpus index, huge sparse embedding table, or claimed GPU benchmark yet. Uses real held-out validation, deterministic batch sampling, resumable checkpoints, and tokens/sec/VRAM logging.
+**Not an exact Dory reproduction.** No giant corpus index, huge sparse embedding table, or claim of general-purpose model quality. Uses real held-out validation, deterministic batch sampling, resumable checkpoints, and tokens/sec/VRAM logging.
+
+## Research roadmap
+
+See [Fish research design and roadmap](docs/research-roadmap.md) for the full project vision, experimental evidence, architecture hypotheses, qualification gates, and development sequence. Phase A through B.2.1 have local benchmark results; B.3 is implemented and awaiting qualification.
 
 ## Start here
 
@@ -42,7 +46,7 @@ The second half of training samples loop counts 1–4. This is a simplified abla
 
 `runs/<name>/metrics.jsonl` contains loss, validation perplexity, step time, tokens/s, loop count, total tokens, peak GPU allocated VRAM. `last.pt` saves optimizer and RNG state; `best.pt` contains validation-best weights. Resume with `--resume`, using the same config. Use a new `--out` for independent experiments.
 
-If you get CUDA OOM, lower `batch_size`, then `block_size`. Increase `grad_accum` to maintain comparable effective batch size. 8 GB fit has not yet been tested on actual hardware.
+If you get CUDA OOM, lower `batch_size`, then `block_size`. Increase `grad_accum` to maintain comparable effective batch size. The small byte-level reference and Phase A/B optimizer experiments have run on an RTX 4060 8 GB; new architectures still require qualification.
 
 ## Phase A automated GPU benchmark
 
