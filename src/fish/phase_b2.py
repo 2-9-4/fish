@@ -39,14 +39,15 @@ def plan(spec, sequences, micro):
     if b%micro or sequences%b: raise ValueError("incompatible batch or budget")
     return [b//micro]*(sequences//b)
 
-def main(argv=None):
+def main(argv=None, cases_registry=None):
+    registry = CASES if cases_registry is None else cases_registry
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config",default="configs/4060-byte.json")
     p.add_argument("--data",default="data/tinystories-byte")
     p.add_argument("--prepare",action="store_true")
     p.add_argument("--max-docs",type=int,default=100000)
     p.add_argument("--out",type=Path,default=Path("runs/phase-b2"))
-    p.add_argument("--cases",default=",".join(CASES))
+    p.add_argument("--cases",default=",".join(registry))
     p.add_argument("--seeds",default="1337,1338")
     p.add_argument("--reference-steps",type=int,default=720)
     p.add_argument("--microbatch",type=int,default=16,choices=(8,16))
@@ -58,11 +59,11 @@ def main(argv=None):
     cfg=read_json(a.config); cfg["data"]=a.data
     names=a.cases.split(","); seeds=list(map(int,a.seeds.split(",")))
     targets=list(map(float,a.targets.split(",")))
-    if any(n not in CASES for n in names) or len(set(names))!=len(names) or len(set(seeds))!=len(seeds):
+    if any(n not in registry for n in names) or len(set(names))!=len(names) or len(set(seeds))!=len(seeds):
         p.error("unknown or duplicate case/seed")
     if a.reference_steps<12 or a.reference_steps%6: p.error("reference steps must be a positive multiple of six, >=12")
     sequences=a.reference_steps*64
-    plans={n:plan(CASES[n],sequences,a.microbatch) for n in names}
+    plans={n:plan(registry[n],sequences,a.microbatch) for n in names}
     jobs=[(n,s) for n in names for s in seeds]; random.Random(1337).shuffle(jobs)
     if a.dry_run:
         for n,s in jobs: print(n,s,len(plans[n]),sum(plans[n])*a.microbatch*cfg["block_size"])
@@ -74,9 +75,9 @@ def main(argv=None):
     hashes={n:sha256(data/n) for n in ("meta.json","train.bin","val.bin")}
     out=a.out.resolve(); out.mkdir(parents=True,exist_ok=False)
     report=dict(config=cfg,git=capture(["git","rev-parse","HEAD"]),dataset=read_json(data/"meta.json"),
-        dataset_hashes=hashes,token_budget=sequences*cfg["block_size"],specs={n:CASES[n] for n in names},runs=[])
+        dataset_hashes=hashes,token_budget=sequences*cfg["block_size"],specs={n:registry[n] for n in names},runs=[])
     for n,s in jobs:
-        spec=CASES[n]; batches=plans[n]; total=len(batches)
+        spec=registry[n]; batches=plans[n]; total=len(batches)
         # Warmup here is timing warmup, and still counts towards token budget.
         warm=min(20,max(1,total//10))
         # Approximately equal token spacing for fixed batches; growth uses update spacing.
@@ -84,7 +85,7 @@ def main(argv=None):
         opt=dict(spec.get("optimizer",{"muon_lr":.005}))
         if "switch_fraction" in opt: opt["switch_at"]=round(opt.pop("switch_fraction")*total)
         local=dict(cfg,seed=s,steps=total,batch_size=a.microbatch,grad_accum=batches[0],
-                   warmup_steps=round(total*spec.get("warmup_fraction",50/720)))
+                   warmup_steps=min(total-1, spec.get("warmup_steps", round(total*spec.get("warmup_fraction",50/720)))))
         if "weight_decay" in spec: local["weight_decay"]=spec["weight_decay"]
         name=f"{n}-s{s}"; d=out/name; d.mkdir()
         case=Case(name,None,a.microbatch,batches[0],sync="window",compile_mode="default")
